@@ -627,7 +627,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 fullscreen.visibility = View.VISIBLE
                 mainColumn.visibility = View.GONE
-                setImmersive(true)
+                applyFullscreen(true)
             }
 
             override fun onHideCustomView() {
@@ -662,10 +662,10 @@ class MainActivity : AppCompatActivity() {
         customCallback?.onCustomViewHidden()
         customView = null
         customCallback = null
-        setImmersive(false)
+        applyFullscreen(false)
     }
 
-    private fun setImmersive(on: Boolean) {
+    private fun applyFullscreen(on: Boolean) {
         val c = WindowCompat.getInsetsController(window, window.decorView)
         if (on) {
             c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
