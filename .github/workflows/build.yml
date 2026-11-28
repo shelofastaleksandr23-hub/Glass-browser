@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -44,3 +46,14 @@ jobs:
         with:
           name: GlassBrowser-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk GlassBrowser.apk
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest GlassBrowser.apk \
+            --title "Glass Browser (последняя сборка)" \
+            --notes "Debug APK, собранный из коммита ${{ github.sha }}" \
+            --target ${{ github.sha }}
