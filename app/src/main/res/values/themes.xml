@@ -2,9 +2,22 @@
 <resources>
     <style name="Theme.GlassBrowser" parent="Theme.Material3.Dark.NoActionBar">
         <item name="colorPrimary">@color/neon_purple</item>
-        <item name="colorSurface">@color/bg_dark2</item>
-        <item name="android:statusBarColor">@color/bg_dark</item>
-        <item name="android:navigationBarColor">@color/bg_dark</item>
-        <item name="android:windowBackground">@color/bg_dark</item>
+        <item name="colorSurface">#000000</item>
+        <item name="colorSurfaceContainer">#000000</item>
+        <item name="colorSurfaceContainerHigh">#000000</item>
+        <item name="colorSurfaceContainerHighest">#0A0A0A</item>
+        <item name="colorSurfaceVariant">#0A0A0A</item>
+        <item name="android:colorBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.GlassBrowser.Dialog</item>
+    </style>
+
+    <style name="ThemeOverlay.GlassBrowser.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorSurface">#000000</item>
+        <item name="colorSurfaceContainerHigh">#000000</item>
+        <item name="android:colorBackground">#000000</item>
+        <item name="colorPrimary">@color/neon_purple</item>
     </style>
 </resources>

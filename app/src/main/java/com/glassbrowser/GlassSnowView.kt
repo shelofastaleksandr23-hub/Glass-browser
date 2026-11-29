@@ -43,6 +43,27 @@ class GlassSnowView @JvmOverloads constructor(
             invalidate()
         }
 
+    /** 0 — стеклянные фигуры на чёрном, 1 — чистый чёрный, 2 — своя картинка. */
+    var bgMode: Int = 0
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** true — рисуем только снег на прозрачном фоне (поверх страниц). */
+    var overlayMode: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** 0 — мало, 1 — средне, 2 — много. */
+    var snowLevel: Int = 1
+        set(value) {
+            field = value.coerceIn(0, 2)
+            invalidate()
+        }
+
     var wallpaper: Bitmap? = null
         set(value) {
             field = value
@@ -129,12 +150,7 @@ class GlassSnowView @JvmOverloads constructor(
         val wf = w.toFloat()
         val hf = h.toFloat()
 
-        bgPaint.shader = LinearGradient(
-            0f, 0f, 0f, hf,
-            intArrayOf(Color.rgb(7, 4, 15), Color.rgb(22, 9, 48), Color.rgb(10, 5, 24)),
-            floatArrayOf(0f, .55f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        bgPaint.color = Color.BLACK
         val big = max(wf, hf)
         aurora1 = RadialGradient(
             0f, 0f, big * .75f,
@@ -200,7 +216,13 @@ class GlassSnowView @JvmOverloads constructor(
         lastNanos = now
         if (animating) time += dt
 
-        val wp = wallpaper
+        if (overlayMode) {
+            if (snowEnabled) drawSnow(canvas, w, h, if (animating) dt else 0f)
+            if (animating && windowVisible) postInvalidateOnAnimation()
+            return
+        }
+
+        val wp = if (bgMode == 2) wallpaper else null
         if (wp != null) {
             val scale = max(w / wp.width, h / wp.height)
             val dw = wp.width * scale
@@ -210,11 +232,10 @@ class GlassSnowView @JvmOverloads constructor(
             canvas.drawRect(0f, 0f, w, h, dimPaint)
         } else {
             canvas.drawRect(0f, 0f, w, h, bgPaint)
-            drawAurora(canvas, w, h)
-            for (s in shapes) drawShape(canvas, s, w, h)
+            if (bgMode == 0) for (s in shapes) drawShape(canvas, s, w, h)
         }
 
-        canvas.drawRect(0f, h * .88f, w, h, groundPaint)
+        if (bgMode != 1) canvas.drawRect(0f, h * .88f, w, h, groundPaint)
         if (snowEnabled) drawSnow(canvas, w, h, if (animating) dt else 0f)
 
         if (animating && windowVisible) postInvalidateOnAnimation()
@@ -280,7 +301,9 @@ class GlassSnowView @JvmOverloads constructor(
     }
 
     private fun drawSnow(canvas: Canvas, w: Float, h: Float, dt: Float) {
-        for (f in flakes) {
+        val limit = min(flakes.size, SNOW_COUNTS[snowLevel])
+        for (i in 0 until limit) {
+            val f = flakes[i]
             f.y += f.speed * dt
             if (f.y - f.r > h) {
                 f.y = -f.r * 2f
@@ -331,6 +354,7 @@ class GlassSnowView @JvmOverloads constructor(
     }
 
     companion object {
-        private const val FLAKE_COUNT = 110
+        private const val FLAKE_COUNT = 200
+        private val SNOW_COUNTS = intArrayOf(50, 110, 200)
     }
 }
