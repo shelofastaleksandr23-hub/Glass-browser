@@ -301,6 +301,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val grid = findViewById<GridLayout>(R.id.quickGrid)
+        grid.removeAllViews()
         val links = listOf(
             "Google" to "https://www.google.com",
             "YouTube" to "https://www.youtube.com",
@@ -309,7 +310,7 @@ class MainActivity : AppCompatActivity() {
             "Яндекс" to "https://yandex.ru",
             "DuckDuckGo" to "https://duckduckgo.com"
         )
-        for ((name, url) in links) {
+        for ((name, url) in links + store.customLinks().map { it.title to it.url }) {
             val chip = TextView(this)
             chip.text = name
             chip.gravity = Gravity.CENTER
@@ -325,6 +326,21 @@ class MainActivity : AppCompatActivity() {
             lp.setMargins(dp(5), dp(5), dp(5), dp(5))
             chip.layoutParams = lp
             chip.setOnClickListener { go(url) }
+            chip.setOnLongClickListener {
+                if (store.customLinks().any { it.url == url }) {
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle("Убрать «$name» со стартовой?")
+                        .setPositiveButton("Убрать") { _, _ ->
+                            store.removeCustomLink(url)
+                            setupStartPage()
+                        }
+                        .setNegativeButton("Отмена", null)
+                        .show()
+                    true
+                } else {
+                    false
+                }
+            }
             grid.addView(chip)
         }
     }
@@ -800,65 +816,6 @@ class MainActivity : AppCompatActivity() {
     // Меню, закладки, история
     // ------------------------------------------------------------------
 
-    private fun showMenu() {
-        val tab = current ?: return
-        val onPage = !tab.isHome && tab.url.startsWith("http")
-        val bookmarked = onPage && store.isBookmarked(tab.url)
-
-        val labels = mutableListOf<String>()
-        val actions = mutableListOf<() -> Unit>()
-        fun add(label: String, action: () -> Unit) {
-            labels.add(label)
-            actions.add(action)
-        }
-
-        add("Новая вкладка") { openTab(false) }
-        add("Вкладка инкогнито") { openTab(true) }
-        if (onPage) {
-            if (bookmarked) {
-                add("Убрать из закладок") {
-                    store.removeBookmark(tab.url)
-                    toast("Убрано из закладок")
-                }
-            } else {
-                add("В закладки") {
-                    store.addBookmark(
-                        Entry(tab.title.ifBlank { tab.url }, tab.url, System.currentTimeMillis())
-                    )
-                    toast("Добавлено в закладки")
-                }
-            }
-            add("Поделиться ссылкой") { shareUrl(tab.url) }
-            add(if (tab.desktop) "Мобильная версия" else "Версия для ПК") { toggleDesktop(tab) }
-        }
-        add("Закладки") { showBookmarks() }
-        add("История") { showHistory() }
-        add("Загрузки") {
-            try {
-                startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
-            } catch (_: Exception) {
-                toast("Не удалось открыть загрузки")
-            }
-        }
-        add(if (store.snow) "Снег: выключить" else "Снег: включить") {
-            store.snow = !store.snow
-            glass.snowEnabled = store.snow
-        }
-        add("Поисковик: ${Store.ENGINES[store.engine].first}") { pickEngine() }
-        add("Свои обои…") { pickWallpaper.launch("image/*") }
-        if (glass.wallpaper != null) {
-            add("Сбросить обои") {
-                File(filesDir, WALLPAPER_FILE).delete()
-                glass.wallpaper = null
-            }
-        }
-        add("Очистить данные…") { confirmClear() }
-
-        MaterialAlertDialogBuilder(this)
-            .setItems(labels.toTypedArray()) { _, i -> actions[i]() }
-            .show()
-    }
-
     private fun showBookmarks() {
         showEntries("Закладки (удержание — удалить)", store.bookmarks(), { store.removeBookmark(it.url) }, null)
     }
@@ -966,6 +923,8 @@ class MainActivity : AppCompatActivity() {
                 bmp.compress(Bitmap.CompressFormat.JPEG, 90, it)
             }
             glass.wallpaper = bmp
+            store.bgMode = 2
+            applyVisualSettings()
             toast("Обои установлены")
         } catch (_: Exception) {
             toast("Не удалось загрузить картинку")
@@ -1231,6 +1190,481 @@ document.close();
         scanQr.launch(
             ScanOptions().setPrompt("Наведи на QR-код").setBeepEnabled(false).setOrientationLocked(false)
         )
+    }
+
+    // ------------------------------------------------------------------
+    // Встроенный прокси (ядро Xray)
+    // ------------------------------------------------------------------
+
+    private fun startProxy(link: String, done: (String?) -> Unit) {
+        bgExec.execute {
+            val err = ProxyEngine.start(applicationContext, link)
+            if (err != null) {
+                runOnUiThread {
+                    store.proxyEnabled = false
+                    toast("Прокси: $err")
+                    done(err)
+                }
+                return@execute
+            }
+            runOnUiThread {
+                if (!ProxyEngine.webViewProxySupported()) {
+                    bgExec.execute { ProxyEngine.stop() }
+                    store.proxyEnabled = false
+                    toast("Этот WebView не поддерживает прокси. Обнови Android System WebView.")
+                    done("unsupported")
+                } else {
+                    ProxyEngine.applyToWebView(true) {
+                        runOnUiThread {
+                            store.proxyEnabled = true
+                            done(null)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopProxy(done: () -> Unit) {
+        store.proxyEnabled = false
+        ProxyEngine.applyToWebView(false) {
+            bgExec.execute {
+                ProxyEngine.stop()
+                runOnUiThread { done() }
+            }
+        }
+    }
+
+    private fun toggleProxy() {
+        if (store.proxyEnabled || ProxyEngine.running) {
+            stopProxy {
+                toast("Прокси выключен")
+                current?.web?.reload()
+                showProxy()
+            }
+            return
+        }
+        val servers = store.servers()
+        if (servers.isEmpty()) {
+            toast("Сначала добавь сервер или подписку")
+            return
+        }
+        var link = store.activeServer
+        if (servers.none { it.url == link }) link = servers[0].url
+        store.activeServer = link
+        toast("Подключаюсь…")
+        startProxy(link) { err ->
+            if (err == null) {
+                toast("Прокси включён")
+                current?.web?.reload()
+            }
+            showProxy()
+        }
+    }
+
+    private fun selectServer(e: Entry) {
+        store.activeServer = e.url
+        if (store.proxyEnabled || ProxyEngine.running) {
+            toast("Переключаюсь на ${e.title}…")
+            startProxy(e.url) { err ->
+                if (err == null) current?.web?.reload()
+                showProxy()
+            }
+        } else {
+            showProxy()
+        }
+    }
+
+    private fun showProxy() {
+        val servers = store.servers()
+        val on = store.proxyEnabled && ProxyEngine.running
+        val labels = mutableListOf<String>()
+        labels.add(if (on) "⏻ Прокси включён — выключить" else "⏻ Прокси выключен — включить")
+        labels.add("＋ Добавить сервер или подписку…")
+        labels.add("📋 Вставить из буфера обмена")
+        labels.add("↻ Обновить подписки")
+        labels.add("⚡ Проверить задержку серверов")
+        for (e in servers) labels.add((if (e.url == store.activeServer) "✓ " else "    ") + e.title)
+
+        val d = MaterialAlertDialogBuilder(this)
+            .setTitle("VPN / Прокси (только браузер)")
+            .setItems(labels.toTypedArray()) { _, i ->
+                when (i) {
+                    0 -> toggleProxy()
+                    1 -> showAddServer(null)
+                    2 -> {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                        if (text.isBlank()) toast("Буфер обмена пуст") else importText(text)
+                    }
+                    3 -> refreshSubscriptions()
+                    4 -> pingAll()
+                    else -> selectServer(servers[i - 5])
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .create()
+        d.setOnShowListener {
+            d.listView.setOnItemLongClickListener { _, _, pos, _ ->
+                if (pos >= 5) {
+                    val e = servers[pos - 5]
+                    val rest = servers.filter { it.url != e.url }
+                    store.saveServers(rest)
+                    if (store.activeServer == e.url) store.activeServer = rest.firstOrNull()?.url ?: ""
+                    d.dismiss()
+                    toast("Сервер удалён")
+                    showProxy()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        d.show()
+        if (servers.isNotEmpty()) toast("Удержание на сервере — удалить")
+    }
+
+    private fun showAddServer(prefill: String?) {
+        val input = EditText(this)
+        input.hint = "vless://…  vmess://…  trojan://…  ss://…  или https://… (подписка)"
+        input.setTextColor(ContextCompat.getColor(this, R.color.text_main))
+        input.setHintTextColor(ContextCompat.getColor(this, R.color.text_dim))
+        input.minLines = 3
+        input.gravity = Gravity.TOP
+        if (prefill != null) input.setText(prefill)
+        val box = FrameLayout(this)
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        box.addView(input)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Добавить сервер")
+            .setView(box)
+            .setPositiveButton("Добавить") { _, _ -> importText(input.text.toString()) }
+            .setNegativeButton("Отмена") { _, _ -> showProxy() }
+            .show()
+    }
+
+    /** Принимает ссылки серверов (по одной в строке) или адрес подписки. */
+    private fun importText(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        if ((text.startsWith("http://") || text.startsWith("https://")) && !text.contains('\n')) {
+            val subs = store.subscriptions()
+            if (subs.none { it.url == text }) {
+                val host = try { Uri.parse(text).host ?: text } catch (_: Exception) { text }
+                subs.add(Entry(host, text, System.currentTimeMillis()))
+                store.saveSubscriptions(subs)
+            }
+            toast("Загружаю подписку…")
+            bgExec.execute {
+                val list = try { ProxyEngine.fetchSubscription(text) } catch (_: Exception) { null }
+                runOnUiThread {
+                    if (list == null) {
+                        toast("Не удалось загрузить подписку")
+                    } else {
+                        toast("Добавлено серверов: ${mergeServers(list)}")
+                    }
+                    showProxy()
+                }
+            }
+        } else {
+            val list = ProxyEngine.parseList(text)
+            toast(if (list.isEmpty()) "Не нашёл ссылок серверов" else "Добавлено серверов: ${mergeServers(list)}")
+            showProxy()
+        }
+    }
+
+    /** Добавляет новые серверы и возвращает, сколько реально добавлено. */
+    private fun mergeServers(incoming: List<Entry>): Int {
+        val all = store.servers()
+        var added = 0
+        for (e in incoming) {
+            if (all.none { it.url == e.url }) {
+                all.add(e)
+                added++
+            }
+        }
+        store.saveServers(all)
+        if (store.activeServer.isEmpty() && all.isNotEmpty()) store.activeServer = all[0].url
+        return added
+    }
+
+    private fun refreshSubscriptions() {
+        val subs = store.subscriptions()
+        if (subs.isEmpty()) {
+            toast("Подписок нет. Добавь адрес подписки")
+            return
+        }
+        toast("Обновляю подписки…")
+        bgExec.execute {
+            var added = 0
+            var failed = 0
+            val fetched = mutableListOf<Entry>()
+            for (sub in subs) {
+                try {
+                    fetched.addAll(ProxyEngine.fetchSubscription(sub.url))
+                } catch (_: Exception) {
+                    failed++
+                }
+            }
+            runOnUiThread {
+                added = mergeServers(fetched)
+                toast("Новых серверов: $added" + if (failed > 0) ", ошибок: $failed" else "")
+                showProxy()
+            }
+        }
+    }
+
+    private fun pingAll() {
+        val servers = store.servers()
+        if (servers.isEmpty()) {
+            toast("Серверов нет")
+            return
+        }
+        toast("Проверяю задержку…")
+        bgExec.execute {
+            val lines = servers.map { e ->
+                val ms = ProxyEngine.ping(applicationContext, e.url)
+                e.title + "  —  " + (if (ms >= 0) "$ms мс" else "нет ответа")
+            }
+            runOnUiThread {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Задержка")
+                    .setItems(lines.toTypedArray(), null)
+                    .setPositiveButton("Ок") { _, _ -> showProxy() }
+                    .show()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Меню и настройки
+    // ------------------------------------------------------------------
+
+    private fun showMenu() {
+        val tab = current ?: return
+        val onPage = !tab.isHome && tab.url.startsWith("http")
+        val bookmarked = onPage && store.isBookmarked(tab.url)
+
+        val labels = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        fun add(label: String, action: () -> Unit) {
+            labels.add(label)
+            actions.add(action)
+        }
+
+        add("Новая вкладка") { openTab(false) }
+        add("Вкладка инкогнито") { openTab(true) }
+        if (onPage) {
+            if (bookmarked) {
+                add("Убрать из закладок") {
+                    store.removeBookmark(tab.url)
+                    toast("Убрано из закладок")
+                }
+            } else {
+                add("В закладки") {
+                    store.addBookmark(Entry(tab.title.ifBlank { tab.url }, tab.url, System.currentTimeMillis()))
+                    toast("Добавлено в закладки")
+                }
+            }
+            add("Найти на странице") { showFind() }
+            add("Режим чтения") { readerMode() }
+            add("Сохранить как PDF") { savePdf() }
+            add("Поделиться ссылкой") { shareUrl(tab.url) }
+            add(if (tab.desktop) "Мобильная версия" else "Версия для ПК") { toggleDesktop(tab) }
+            add("Добавить на стартовую") {
+                store.addCustomLink(Entry(tab.title.ifBlank { tab.url }, tab.url, System.currentTimeMillis()))
+                setupStartPage()
+                toast("Ссылка добавлена на стартовую")
+            }
+        }
+        add("Закладки") { showBookmarks() }
+        add("История") { showHistory() }
+        add("Загрузки") { showDownloads() }
+        add("Сканер QR-кодов") { startQr() }
+        add("Голосовой поиск") { startVoice() }
+        add(if (store.proxyEnabled && ProxyEngine.running) "VPN / Прокси: включён" else "VPN / Прокси") { showProxy() }
+        add("Настройки") { showSettings() }
+
+        MaterialAlertDialogBuilder(this)
+            .setItems(labels.toTypedArray()) { _, i -> actions[i]() }
+            .show()
+    }
+
+    private fun showSettings() {
+        val snowNames = listOf("мало", "средне", "много")
+        val bgNames = listOf("стекло и снег на чёрном", "чисто чёрный", "своя картинка")
+        fun onOff(b: Boolean) = if (b) "вкл" else "выкл"
+
+        val labels = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        fun add(label: String, action: () -> Unit) {
+            labels.add(label)
+            actions.add(action)
+        }
+
+        add("Блокировщик рекламы: ${onOff(store.adblock)} (заблокировано: ${AdBlock.blocked})") {
+            store.adblock = !store.adblock
+            showSettings()
+        }
+        add("Блокировать всплывающие окна: ${onOff(store.popupBlock)}") {
+            store.popupBlock = !store.popupBlock
+            showSettings()
+        }
+        add("Тёмная тема сайтов: ${onOff(store.darkWeb)}") {
+            store.darkWeb = !store.darkWeb
+            for (t in tabs) {
+                t.web?.let {
+                    applyDarkMode(it.settings)
+                    it.reload()
+                }
+            }
+            showSettings()
+        }
+        add("Блокировка отпечатком: ${onOff(store.biometricLock)}") {
+            store.biometricLock = !store.biometricLock
+            if (store.biometricLock) unlocked = true
+            showSettings()
+        }
+        add("Снег: ${onOff(store.snow)}") {
+            store.snow = !store.snow
+            applyVisualSettings()
+            showSettings()
+        }
+        add("Снег поверх страниц: ${onOff(store.snowOverPages)}") {
+            store.snowOverPages = !store.snowOverPages
+            applyVisualSettings()
+            showSettings()
+        }
+        add("Количество снега: ${snowNames[store.snowLevel]}") {
+            store.snowLevel = (store.snowLevel + 1) % 3
+            applyVisualSettings()
+            showSettings()
+        }
+        add("Фон: ${bgNames[store.bgMode]}") { pickBackground() }
+        add("Свои обои…") { pickWallpaper.launch("image/*") }
+        if (glass.wallpaper != null) {
+            add("Сбросить обои") {
+                File(filesDir, WALLPAPER_FILE).delete()
+                glass.wallpaper = null
+                if (store.bgMode == 2) store.bgMode = 0
+                applyVisualSettings()
+                showSettings()
+            }
+        }
+        add("Поисковик: ${Store.ENGINES[store.engine].first}") { pickEngine() }
+        add("Сделать браузером по умолчанию") { openDefaultBrowserSettings() }
+        add("Очистить данные…") { confirmClear() }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Настройки")
+            .setItems(labels.toTypedArray()) { _, i -> actions[i]() }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    private fun pickBackground() {
+        val names = arrayOf("Стекло и снег на чёрном", "Чисто чёрный", "Своя картинка")
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Фон")
+            .setSingleChoiceItems(names, store.bgMode) { d, i ->
+                d.dismiss()
+                if (i == 2 && glass.wallpaper == null) {
+                    pickWallpaper.launch("image/*")
+                } else {
+                    store.bgMode = i
+                    applyVisualSettings()
+                }
+            }
+            .show()
+    }
+
+    private fun openDefaultBrowserSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: Exception) {
+                toast("Открой Настройки → Приложения → Приложения по умолчанию")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Менеджер загрузок
+    // ------------------------------------------------------------------
+
+    private class DlItem(val id: Long, val label: String, val ok: Boolean, val mime: String?)
+
+    private fun showDownloads() {
+        val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+        val items = mutableListOf<DlItem>()
+        try {
+            dm.query(DownloadManager.Query()).use { c ->
+                val iId = c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)
+                val iTitle = c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)
+                val iStatus = c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
+                val iMime = c.getColumnIndexOrThrow(DownloadManager.COLUMN_MEDIA_TYPE)
+                val iDone = c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val iTotal = c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                while (c.moveToNext() && items.size < 60) {
+                    val status = c.getInt(iStatus)
+                    val done = c.getLong(iDone)
+                    val total = c.getLong(iTotal)
+                    val mark = when (status) {
+                        DownloadManager.STATUS_SUCCESSFUL -> "✓"
+                        DownloadManager.STATUS_FAILED -> "✕"
+                        else -> "⏳ " + (if (total > 0) "${done * 100 / total}%" else "…")
+                    }
+                    val title = c.getString(iTitle) ?: "файл"
+                    items.add(
+                        DlItem(
+                            c.getLong(iId), "$mark  $title",
+                            status == DownloadManager.STATUS_SUCCESSFUL, c.getString(iMime)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (items.isEmpty()) {
+            toast("Загрузок пока нет")
+            return
+        }
+        val d = MaterialAlertDialogBuilder(this)
+            .setTitle("Загрузки (удержание — удалить)")
+            .setItems(items.map { it.label }.toTypedArray()) { _, i ->
+                val item = items[i]
+                if (item.ok) openDownloaded(dm, item.id, item.mime)
+            }
+            .setNegativeButton("Закрыть", null)
+            .create()
+        d.setOnShowListener {
+            d.listView.setOnItemLongClickListener { _, _, pos, _ ->
+                dm.remove(items[pos].id)
+                d.dismiss()
+                toast("Удалено")
+                true
+            }
+        }
+        d.show()
+    }
+
+    private fun openDownloaded(dm: DownloadManager, id: Long, mime: String?) {
+        val uri = dm.getUriForDownloadedFile(id)
+        if (uri == null) {
+            toast("Файл не найден")
+            return
+        }
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime ?: "*/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+        } catch (_: Exception) {
+            toast("Нет приложения для этого файла")
+        }
     }
 
     //__NEW__
