@@ -1357,14 +1357,25 @@ document.close();
             }
             toast("Загружаю подписку…")
             bgExec.execute {
-                val list = try { ProxyEngine.fetchSubscription(text) } catch (_: Exception) { null }
+                var err: String? = null
+                val list = try {
+                    ProxyEngine.fetchSubscription(applicationContext, text)
+                } catch (e: Exception) {
+                    err = e.message ?: "неизвестная ошибка"
+                    null
+                }
                 runOnUiThread {
                     if (list == null) {
-                        toast("Не удалось загрузить подписку")
+                        store.saveSubscriptions(store.subscriptions().filter { it.url != text })
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle("Не удалось загрузить подписку")
+                            .setMessage(err)
+                            .setPositiveButton("Ок") { _, _ -> showProxy() }
+                            .show()
                     } else {
                         toast("Добавлено серверов: ${mergeServers(list)}")
+                        showProxy()
                     }
-                    showProxy()
                 }
             }
         } else {
@@ -1399,18 +1410,28 @@ document.close();
         bgExec.execute {
             var added = 0
             var failed = 0
+            var lastErr = ""
             val fetched = mutableListOf<Entry>()
             for (sub in subs) {
                 try {
-                    fetched.addAll(ProxyEngine.fetchSubscription(sub.url))
-                } catch (_: Exception) {
+                    fetched.addAll(ProxyEngine.fetchSubscription(applicationContext, sub.url))
+                } catch (e: Exception) {
                     failed++
+                    lastErr = e.message ?: ""
                 }
             }
             runOnUiThread {
                 added = mergeServers(fetched)
                 toast("Новых серверов: $added" + if (failed > 0) ", ошибок: $failed" else "")
-                showProxy()
+                if (failed > 0 && lastErr.isNotEmpty()) {
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle("Не все подписки обновились")
+                        .setMessage(lastErr)
+                        .setPositiveButton("Ок") { _, _ -> showProxy() }
+                        .show()
+                } else {
+                    showProxy()
+                }
             }
         }
     }
