@@ -46,6 +46,23 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import android.content.Context
+import android.graphics.Color
+import android.print.PrintManager
+import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.view.MotionEvent
+import android.webkit.WebResourceResponse
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import java.io.ByteArrayInputStream
+import java.util.concurrent.Executors
+import kotlin.math.abs
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
 import kotlin.math.min
@@ -57,6 +74,7 @@ class Tab(val incognito: Boolean) {
     var isHome: Boolean = true
     var loading: Boolean = false
     var desktop: Boolean = false
+    var pinned: Boolean = false
 }
 
 class MainActivity : AppCompatActivity() {
@@ -82,6 +100,21 @@ class MainActivity : AppCompatActivity() {
     private var pendingDownload: Array<String?>? = null
     private var mobileUa: String? = null
 
+    private lateinit var refresh: SwipeRefreshLayout
+    private lateinit var snowOverlay: GlassSnowView
+    private lateinit var findBar: View
+    private lateinit var findInput: EditText
+    private lateinit var findCount: TextView
+    private lateinit var lockCover: View
+    private var unlocked = false
+    private var authenticating = false
+    private var edgeX = -1f
+    private var edgeY = 0f
+    private val bgExec = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var proxyPending = false
+
     private val fileChooser =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
             val uris: Array<Uri>? = if (res.resultCode == RESULT_OK) {
@@ -102,6 +135,17 @@ class MainActivity : AppCompatActivity() {
             } else if (!granted) {
                 toast("Нужно разрешение на запись файлов")
             }
+        }
+
+    private val scanQr = registerForActivityResult(ScanContract()) { res ->
+        val text = res.contents
+        if (!text.isNullOrBlank()) go(text)
+    }
+
+    private val voiceSearch =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+            val text = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (res.resultCode == RESULT_OK && !text.isNullOrBlank()) go(text)
         }
 
     private val pickWallpaper =
@@ -129,8 +173,18 @@ class MainActivity : AppCompatActivity() {
         startSearch = findViewById(R.id.startSearch)
         fullscreen = findViewById(R.id.fullscreen)
 
-        glass.snowEnabled = store.snow
+        refresh = findViewById(R.id.refresh)
+        snowOverlay = findViewById(R.id.snowOverlay)
+        findBar = findViewById(R.id.findBar)
+        findInput = findViewById(R.id.findInput)
+        findCount = findViewById(R.id.findCount)
+        lockCover = findViewById(R.id.lockCover)
+        snowOverlay.overlayMode = true
+        applyVisualSettings()
         loadWallpaper()
+        AdBlock.resetCounter(store.blockedCount)
+        setupFindBar()
+        setupRefresh()
         setupStartPage()
         setupButtons()
 
@@ -146,6 +200,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        startupExtras()
         restoreTabs()
         val link = intent?.data
         if (link != null) {
@@ -165,6 +220,7 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         current?.web?.onPause()
         CookieManager.getInstance().flush()
+        store.blockedCount = AdBlock.blocked
         saveTabs()
     }
 
@@ -306,7 +362,7 @@ class MainActivity : AppCompatActivity() {
         if (current !== tab) current?.web?.onPause()
         current = tab
 
-        if (!tab.isHome && tab.web == null) {
+        if (!tab.isHome && tab.web == null && !proxyPending) {
             val w = createWebView(tab)
             tab.web = w
             w.loadUrl(tab.url)
@@ -320,10 +376,12 @@ class MainActivity : AppCompatActivity() {
             webHolder.visibility = View.VISIBLE
             startPage.visibility = View.GONE
             glass.animating = false
+            updateOverlay(true)
         } else {
             webHolder.visibility = View.GONE
             startPage.visibility = View.VISIBLE
             glass.animating = true
+            updateOverlay(false)
         }
         refreshUi()
     }
@@ -366,7 +424,7 @@ class MainActivity : AppCompatActivity() {
 
         fun rebuild() {
             list.removeAllViews()
-            for (t in tabs.toList()) {
+            for (t in tabs.sortedByDescending { it.pinned }) {
                 val row = LinearLayout(this)
                 row.orientation = LinearLayout.HORIZONTAL
                 row.gravity = Gravity.CENTER_VERTICAL
@@ -381,6 +439,11 @@ class MainActivity : AppCompatActivity() {
                 )
                 rowLp.bottomMargin = dp(8)
                 row.layoutParams = rowLp
+                row.setOnLongClickListener {
+                    t.pinned = !t.pinned
+                    rebuild()
+                    true
+                }
                 row.setOnClickListener {
                     show(t)
                     dialog?.dismiss()
@@ -392,7 +455,7 @@ class MainActivity : AppCompatActivity() {
                     else -> t.url
                 }
                 val label = TextView(this)
-                label.text = (if (t.incognito) "🕶 " else "") + name
+                label.text = (if (t.pinned) "📌 " else "") + (if (t.incognito) "🕶 " else "") + name
                 label.setTextColor(ContextCompat.getColor(this, R.color.text_main))
                 label.textSize = 15f
                 label.maxLines = 1
@@ -417,7 +480,7 @@ class MainActivity : AppCompatActivity() {
         rebuild()
 
         dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Вкладки")
+            .setTitle("Вкладки (удержание — закрепить)")
             .setView(scroll)
             .setPositiveButton("+ Вкладка") { _, _ -> openTab(false) }
             .setNeutralButton("+ Инкогнито") { _, _ -> openTab(true) }
@@ -497,12 +560,26 @@ class MainActivity : AppCompatActivity() {
         }
         s.userAgentString = if (tab.desktop) DESKTOP_UA else mobileUa
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !tab.incognito)
+        applyDarkMode(s)
+
+        wv.setFindListener { active, total, done ->
+            if (done && tab === current) {
+                findCount.text = if (total == 0) "0" else "${active + 1}/$total"
+            }
+        }
 
         wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             startDownload(url, userAgent, contentDisposition, mimeType)
         }
 
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (store.adblock && AdBlock.shouldBlock(request.url.host)) {
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+                return null
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val u = request.url
                 return when (u.scheme) {
@@ -603,7 +680,7 @@ class MainActivity : AppCompatActivity() {
                 isUserGesture: Boolean,
                 resultMsg: Message
             ): Boolean {
-                if (!isUserGesture) return false
+                if (!isUserGesture && store.popupBlock) return false
                 val newTab = openTab(tab.incognito, null, popup = true)
                 val transport = resultMsg.obj as WebView.WebViewTransport
                 transport.webView = newTab.web
@@ -904,13 +981,16 @@ class MainActivity : AppCompatActivity() {
         val urls = normal.map { if (it.isHome) "" else it.url }
         val idx = normal.indexOf(current).coerceAtLeast(0)
         store.saveTabs(urls, idx)
+        store.savePinned(normal.map { it.pinned })
     }
 
     private fun restoreTabs() {
         val saved = store.savedTabs()
         if (saved.isEmpty()) return
-        for (u in saved) {
+        val pins = store.savedPinned()
+        for ((i, u) in saved.withIndex()) {
             val t = Tab(false)
+            t.pinned = pins.getOrNull(i) ?: false
             if (u.isNotBlank()) {
                 t.isHome = false
                 t.url = u
@@ -922,6 +1002,239 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Оформление, снег, тёмные сайты, обновление свайпом
+    // ------------------------------------------------------------------
+
+    private fun applyVisualSettings() {
+        glass.bgMode = store.bgMode
+        glass.snowEnabled = store.snow
+        glass.snowLevel = store.snowLevel
+        snowOverlay.snowEnabled = store.snow
+        snowOverlay.snowLevel = store.snowLevel
+        updateOverlay(current?.let { !it.isHome } ?: false)
+    }
+
+    private fun updateOverlay(onPage: Boolean) {
+        val on = onPage && store.snow && store.snowOverPages
+        snowOverlay.visibility = if (on) View.VISIBLE else View.GONE
+        snowOverlay.animating = on
+        refresh.isEnabled = onPage
+    }
+
+    private fun applyDarkMode(s: WebSettings) {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(s, store.darkWeb)
+        }
+    }
+
+    private fun setupRefresh() {
+        refresh.setColorSchemeColors(Color.parseColor("#B26BFF"))
+        refresh.setProgressBackgroundColorSchemeColor(Color.BLACK)
+        refresh.setOnChildScrollUpCallback { _, _ -> (current?.web?.scrollY ?: 0) > 0 }
+        refresh.setOnRefreshListener {
+            val t = current
+            if (t == null || t.isHome) {
+                refresh.isRefreshing = false
+            } else {
+                t.web?.reload()
+                refresh.postDelayed({ refresh.isRefreshing = false }, 800)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Поиск по странице
+    // ------------------------------------------------------------------
+
+    private fun setupFindBar() {
+        findInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: android.text.Editable?) {
+                val q = e?.toString().orEmpty()
+                val w = current?.web ?: return
+                if (q.isEmpty()) {
+                    w.clearMatches()
+                    findCount.text = ""
+                } else {
+                    w.findAllAsync(q)
+                }
+            }
+        })
+        findInput.setOnEditorActionListener { _, _, _ ->
+            current?.web?.findNext(true)
+            true
+        }
+        findViewById<View>(R.id.findNext).setOnClickListener { current?.web?.findNext(true) }
+        findViewById<View>(R.id.findPrev).setOnClickListener { current?.web?.findNext(false) }
+        findViewById<View>(R.id.findClose).setOnClickListener { closeFind() }
+    }
+
+    private fun showFind() {
+        val t = current
+        if (t == null || t.isHome) {
+            toast("Сначала открой страницу")
+            return
+        }
+        findBar.visibility = View.VISIBLE
+        findInput.requestFocus()
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showSoftInput(findInput, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun closeFind() {
+        findBar.visibility = View.GONE
+        current?.web?.clearMatches()
+        findInput.setText("")
+        findCount.text = ""
+        hideKeyboard()
+    }
+
+    // ------------------------------------------------------------------
+    // Жесты от края экрана: назад и вперёд
+    // ------------------------------------------------------------------
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val t = current
+        if (t != null && !t.isHome && customView == null) {
+            val edge = dp(24)
+            val width = resources.displayMetrics.widthPixels
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    edgeX = if (ev.rawX < edge || ev.rawX > width - edge) ev.rawX else -1f
+                    edgeY = ev.rawY
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (edgeX >= 0f) {
+                        val dx = ev.rawX - edgeX
+                        val dy = ev.rawY - edgeY
+                        if (abs(dx) > dp(90) && abs(dx) > abs(dy) * 1.5f) {
+                            if (edgeX < edge && dx > 0) {
+                                goBack()
+                            } else if (edgeX > width - edge && dx < 0) {
+                                t.web?.let { if (it.canGoForward()) it.goForward() }
+                            }
+                        }
+                    }
+                    edgeX = -1f
+                }
+                MotionEvent.ACTION_CANCEL -> edgeX = -1f
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    // ------------------------------------------------------------------
+    // Блокировка отпечатком и запуск прокси
+    // ------------------------------------------------------------------
+
+    private fun startupExtras() {
+        findViewById<View>(R.id.lockRetry).setOnClickListener { if (!authenticating) lockApp() }
+        if (store.biometricLock) lockApp() else unlocked = true
+        if (store.proxyEnabled && store.activeServer.isNotEmpty()) {
+            proxyPending = true
+            startProxy(store.activeServer) {
+                proxyPending = false
+                current?.let { show(it) }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (store.biometricLock && !unlocked && !authenticating) lockApp()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (store.biometricLock) {
+            unlocked = false
+            lockCover.visibility = View.VISIBLE
+        }
+    }
+
+    private fun lockApp() {
+        lockCover.visibility = View.VISIBLE
+        val can = BiometricManager.from(this)
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+        if (can != BiometricManager.BIOMETRIC_SUCCESS) {
+            unlocked = true
+            lockCover.visibility = View.GONE
+            toast("Блокировка не работает: на устройстве не настроен отпечаток или лицо")
+            return
+        }
+        authenticating = true
+        val prompt = BiometricPrompt(
+            this, ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    authenticating = false
+                    unlocked = true
+                    lockCover.visibility = View.GONE
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    authenticating = false
+                }
+            }
+        )
+        prompt.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Glass Browser")
+                .setSubtitle("Подтверди, что это ты")
+                .setNegativeButtonText("Отмена")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                .build()
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Режим чтения, PDF, голос, QR
+    // ------------------------------------------------------------------
+
+    private fun readerMode() {
+        val w = current?.web ?: return
+        val js = """(function(){
+var a=document.querySelector('article')||document.querySelector('main')||document.body;
+var t=document.title,h='';
+[].slice.call(a.querySelectorAll('h1,h2,h3,p,li,blockquote,img')).forEach(function(e){
+ if(e.tagName==='IMG'){ if(e.src&&e.naturalWidth>150) h+='<img src="'+e.src+'">'; }
+ else{ var x=e.innerText.trim(); if(x.length>0) h+='<'+e.tagName+'>'+x.replace(/</g,'&lt;')+'</'+e.tagName+'>'; }
+});
+document.open();
+document.write('<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#000;color:#e6e6e6;font:19px/1.7 serif;max-width:680px;margin:0 auto;padding:20px}h1,h2,h3{color:#fff;font-family:sans-serif}img{max-width:100%;border-radius:12px}</style></head><body><h1>'+t.replace(/</g,'&lt;')+'</h1>'+h+'</body></html>');
+document.close();
+})();"""
+        w.evaluateJavascript(js, null)
+    }
+
+    private fun savePdf() {
+        val w = current?.web ?: return
+        val pm = getSystemService(Context.PRINT_SERVICE) as PrintManager
+        val name = current?.title?.ifBlank { "page" } ?: "page"
+        pm.print(name, w.createPrintDocumentAdapter(name), null)
+    }
+
+    private fun startVoice() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Говорите")
+        try {
+            voiceSearch.launch(i)
+        } catch (_: Exception) {
+            toast("Голосовой ввод недоступен на этом устройстве")
+        }
+    }
+
+    private fun startQr() {
+        scanQr.launch(
+            ScanOptions().setPrompt("Наведи на QR-код").setBeepEnabled(false).setOrientationLocked(false)
+        )
+    }
+
+    //__NEW__
+
     // Вспомогательное
     // ------------------------------------------------------------------
 
